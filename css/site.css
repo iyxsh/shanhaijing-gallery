@@ -176,6 +176,9 @@ img, video { display: block; max-width: 100%; }
   background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 24px;
 }
 .script-text { white-space: pre-wrap; line-height: 1.9; color: var(--ink); font-size: 14px; }
+.script-translation, .script-desc { white-space: pre-wrap; line-height: 1.8; font-size: 13px; margin-top: 14px; color: var(--ink-soft); }
+.script-desc { color: var(--ink-soft); border-left: 2px solid var(--ochre); padding-left: 14px; }
+.script-label { font-family: var(--serif); font-weight: 700; font-size: 12px; letter-spacing: 0.08em; color: var(--ochre); margin-bottom: 6px; }
 .char-lineup { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; margin-top: 18px; }
 .char-item { background: var(--paper-2); border-radius: 12px; padding: 14px; }
 .char-name { font-family: var(--serif); font-weight: 700; }

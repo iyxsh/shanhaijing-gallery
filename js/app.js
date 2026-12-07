@@ -1,8 +1,31 @@
-/* 山海灵怪 · 神话漫剧展卷 —— 纯静态展示站 */
+/* 动态漫作品展卷 —— 纯静态通用展示站 */
 const app = document.getElementById("app");
 const modalRoot = document.getElementById("modal-root");
 
 let DATA = null;
+
+/* 站点级配置（快照 meta.site，缺省回退通用文案） */
+const SITE_FALLBACK = {
+  title: "动态漫作品展卷",
+  subtitle: "系列动态漫作品与分镜画廊",
+  heroTitle: "观卷中万象，览壁上生灵",
+  heroDesc: "系列动态漫作品：以分镜画面墙呈现每一镜的构图与旁白，附成片预览、角色与场景画廊。",
+  footer: "画面为基于文献意象的风格化再创作，非考古复原。",
+};
+const site = () => ({ ...SITE_FALLBACK, ...(DATA?.meta?.site || {}) });
+
+/* 兼容 v2 versions[] 与 v1 扁平结构，统一取剧本字段 */
+function resolveScript(ep) {
+  const sc = ep.script || {};
+  const v = sc.versions?.[sc.currentVersion ?? 0] || sc.versions?.[0] || null;
+  return {
+    text: v?.text || sc.original || "",
+    translation: v?.translation || sc.translation || "",
+    desc: v?.desc || sc.desc || "",
+    characters: v?.characters || sc.characters || [],
+    scenes: v?.scenes || sc.scenes || [],
+  };
+}
 
 /* ---------- 工具 ---------- */
 const esc = (s) =>
@@ -66,10 +89,11 @@ function renderHome() {
     })
     .join("");
 
+  const s = site();
   app.innerHTML = `
     <section class="hero">
-      <h1 class="hero-title">循山海之经，观壁上灵怪</h1>
-      <p class="hero-desc">据《山海经》原文与敦煌壁画意象创作的系列动态漫：以分镜画面墙呈现每一镜的构图与旁白，附成片预览、角色与场景画廊。素材为文献意象的风格化再创作。</p>
+      <h1 class="hero-title">${esc(s.heroTitle)}</h1>
+      <p class="hero-desc">${esc(s.heroDesc)}</p>
     </section>
     ${blocks}`;
 }
@@ -81,7 +105,7 @@ function projCard(proj) {
   const vd = shots.filter((s) => s.video).length;
   const badges = `
         <div class="proj-badges">
-          <span class="badge genre">${esc(proj.genre || "神话")}</span>
+          <span class="badge genre">${esc(proj.genre || "作品")}</span>
           <span class="badge">${esc(proj.status === "done" ? "已完成" : "制作中")}</span>
         </div>`;
   const coverHtml = cover
@@ -124,7 +148,7 @@ function renderProject(projId) {
     <button class="back-btn" type="button" onclick="location.hash='/'">← 返回卷目</button>
     <header class="detail-head">
       <div class="detail-sub">
-        <span class="badge genre">${esc(proj.genre || "神话")}</span>
+        <span class="badge genre">${esc(proj.genre || "作品")}</span>
         <span class="badge">${esc(proj.status === "done" ? "已完成" : "制作中")}</span>
       </div>
       <h1 class="detail-title">${esc(proj.title)}</h1>
@@ -184,9 +208,12 @@ function shotCard(shot) {
 /* 角色 / 场景画廊：优先剧本角色，叠加全局 library 归属本项目的条目 */
 function galleryBlock(proj) {
   const chars = [];
+  const seen = new Set();
   for (const ep of proj.episodes || []) {
-    const v = ep.script?.versions?.[0];
-    for (const c of v?.characters || []) {
+    const sc = resolveScript(ep);
+    for (const c of sc.characters) {
+      if (!c?.name || seen.has(c.name)) continue;
+      seen.add(c.name);
       chars.push({ name: c.name, desc: [c.role, c.appearance].filter(Boolean).join("；"), source: "剧本设定" });
     }
   }
@@ -224,14 +251,22 @@ function galleryBlock(proj) {
 }
 
 function scriptBlock(proj) {
-  let text = "", chars = [];
+  const texts = [], translations = [], descs = [], chars = [];
+  const charSeen = new Set();
   for (const ep of proj.episodes || []) {
-    const v = ep.script?.versions?.[0];
-    if (v?.text && !text) text = v.text;
-    chars = chars.concat(v?.characters || []);
+    const sc = resolveScript(ep);
+    if (sc.text) texts.push(sc.text);
+    if (sc.translation) translations.push(sc.translation);
+    if (sc.desc) descs.push(sc.desc);
+    for (const c of sc.characters) {
+      if (c?.name && !charSeen.has(c.name)) {
+        charSeen.add(c.name);
+        chars.push(c);
+      }
+    }
   }
-  if (!text && !chars.length) {
-    return `<section class="section"><h2 class="section-title">剧本原文</h2><div class="empty-tip">剧本待补。</div></section>`;
+  if (!texts.length && !translations.length && !descs.length && !chars.length) {
+    return `<section class="section"><h2 class="section-title">剧本与人物</h2><div class="empty-tip">剧本待补。</div></section>`;
   }
   const charLineup = chars.map((c) => `
     <div class="char-item">
@@ -243,7 +278,9 @@ function scriptBlock(proj) {
     <section class="section">
       <h2 class="section-title">剧本与人物</h2>
       <div class="script-panel">
-        ${text ? `<div class="script-text">${esc(text)}</div>` : ""}
+        ${texts.length ? `<div class="script-text"><div class="script-label">原文</div>${texts.map(esc).join("<br/>")}</div>` : ""}
+        ${translations.length ? `<div class="script-translation"><div class="script-label">白话释义</div>${translations.map(esc).join("<br/>")}</div>` : ""}
+        ${descs.length ? `<div class="script-desc"><div class="script-label">考述</div>${descs.map(esc).join("<br/>")}</div>` : ""}
         ${charLineup ? `<div class="char-lineup">${charLineup}</div>` : ""}
       </div>
     </section>`;
@@ -308,10 +345,21 @@ function bindShotCards(proj) {
   });
 }
 
+/* 回填站点外壳：标题、导航品牌、页脚（取快照 meta.site，缺省通用兜底） */
+function applySiteChrome() {
+  const s = site();
+  document.title = s.title;
+  const setText = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+  setText("brandTitle", s.title);
+  setText("brandSub", s.subtitle);
+  setText("siteFooter", s.footer);
+}
+
 async function init() {
   const res = await fetch("data/projects.json");
   if (!res.ok) throw new Error(`projects.json HTTP ${res.status}`);
   DATA = await res.json();
+  applySiteChrome();
   route();
   window.addEventListener("hashchange", route);
 }
