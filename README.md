@@ -52,7 +52,13 @@ python3 gallery-site/scripts/sync.py
 - 全片 21MB、两条镜头视频共 18MB 一期入包演示；二期大素材（视频/全片）建议走对象存储/CDN，静态包只留关键帧与立绘。
 - 山海经三集目前仅 3 张立绘；精卫 8 镜无关键帧、九尾狐/刑天 0 镜，页面如实显示占位与「分镜待补」。
 
+## 部署（GitHub Pages）
+
+- 仓库：`iyxsh/shanhaijing-gallery`（公开，main 分支根目录）。
+- 首次启用：仓库 **Settings → Pages → Source** 选 `Deploy from a branch`，Branch 选 `main` / `(root)`，保存；等待部署后访问 `https://iyxsh.github.io/shanhaijing-gallery/`。
+- 后续更新：本地改完跑 `scripts/sync.py` 刷新快照，`git add -A && git commit && git push origin main` 即可，Pages 自动重新部署。
+
 ## 二期 / 待办
 
-- 山海经三集素材补齐后回填快照；大素材 CDN 化；响应式与浅动效打磨。
+- 山海经三集素材补齐后回填快照；大素材后续 CDN 化。
 - 展示站保持只读；在线编辑与生成不进入本端。
