@@ -8,6 +8,9 @@
 - 项目级：`visibility` ∈ {`private`, `public`}，缺省视为 `private`；且必须 `published` 为真。
   二者任一不满足 → 整个项目（含其素材、分镜、成片）一律跳过，并计入"跳过 private/未发布"。
 - 素材库项：`visibility` 缺省视为 `private`，仅 `public` 导出。
+- 软删闸门：项目/集/镜头/素材条目/导出记录/素材库项只要带 `deleted=true`
+  （或非空 `deletedAt`/`deleted_at`）即整体剔除；被剔除素材的文件路径不再
+  被快照引用，真实导出时由残留清理从 `assets/` 删除。
 - 图片导出：最长边压到 `MAX_EDGE` 以内并重编码，**剥离全部 EXIF**（含 GPS/设备/时间）。
 - 生成后清理：`assets/` 下不再被快照引用的文件会被删除（`--keep-stale` 可关闭），避免旧素材残留继续暴露。
 
@@ -40,6 +43,7 @@ RASTER_EXT = {".png", ".jpg", ".jpeg", ".webp"}
 copied: list[str] = []
 skipped: list[str] = []
 skipped_private: list[str] = []
+skipped_deleted: list[str] = []
 exif_stripped = 0
 CHECK = False
 
@@ -67,6 +71,19 @@ def is_public_item(item: dict, public_ids: set[str]) -> bool:
         if str(used).split("/")[0] in public_ids:
             return True
     return False
+
+
+def is_soft_deleted(item) -> bool:
+    """软删判定（DATA-06 / CMP-02 延伸）：``deleted=true`` 或存在非空删除时间戳。
+
+    镜头、素材条目、导出记录、素材库项、整项目均可能带该标记；
+    软删内容不得进入无鉴权公开快照。
+    """
+    if not isinstance(item, dict):
+        return False
+    if bool(item.get("deleted")):
+        return True
+    return bool(item.get("deletedAt") or item.get("deleted_at"))
 
 
 # ---------------------------------------------------------------- 路径
@@ -158,6 +175,9 @@ def clean_release(target: dict, proj_id: str) -> None:
         rel["finalVideo"] = clean_asset_path(rel["finalVideo"], proj_id)
     kept = []
     for exp in rel.get("exports") or []:
+        # 软删的导出记录不进入快照（其文件也会因无引用被 prune 清理）。
+        if is_soft_deleted(exp):
+            continue
         exp["path"] = clean_asset_path(exp.get("path"), proj_id)
         if exp["path"]:
             kept.append(exp)
@@ -173,6 +193,9 @@ def clean_assets(assets: dict, proj_id: str) -> None:
     for key in ("characters", "scenes", "props", "keyframes", "frames"):
         cleaned = []
         for item in assets.get(key) or []:
+            # 软删的角色/场景/道具/关键帧/镜头素材整体剔除。
+            if isinstance(item, dict) and is_soft_deleted(item):
+                continue
             if isinstance(item, str):
                 cleaned.append(clean_asset_path(item, proj_id))
             elif isinstance(item, dict) and item.get("image"):
@@ -284,19 +307,37 @@ def main() -> int:
         if not is_public_project(proj):
             skipped_private.append(pid)
             continue
+        # 软删项目整体不导出（即使 visibility=public）。
+        if is_soft_deleted(proj):
+            skipped_deleted.append(pid)
+            continue
         clean_assets(proj.get("assets") or {}, pid)
         clean_release(proj, pid)
+        kept_episodes = []
         for ep in proj.get("episodes", []):
+            if is_soft_deleted(ep):
+                skipped_deleted.append(f"{pid}/{ep.get('id', '?')}")
+                continue
             clean_assets(ep.get("assets") or {}, pid)
             clean_release(ep, pid)
-            for shot in ep.get("shots", []):
+            # 软删镜头不进入导出；其素材路径随之从快照引用集合消失，
+            # 真实运行时由 prune_stale 从 assets/ 删除。
+            ep["shots"] = [
+                shot for shot in ep.get("shots", []) if not is_soft_deleted(shot)
+            ]
+            for shot in ep["shots"]:
                 clean_shot(shot, pid)
+            kept_episodes.append(ep)
+        proj["episodes"] = kept_episodes
         fallback_full_video(proj)
         out_projects.append(proj)
 
     out_library = []
     public_ids = {p["id"] for p in out_projects}
     for item in data.get("library", []):
+        if is_soft_deleted(item):
+            skipped_deleted.append(item.get("id", "?"))
+            continue
         if not is_public_item(item, public_ids):
             skipped_private.append(item.get("id", "?"))
             continue
@@ -317,6 +358,7 @@ def main() -> int:
     print(f"{tag}快照: {OUT_DATA.relative_to(ROOT.parent)}（项目 {len(out_projects)} / 素材库 {len(out_library)}）")
     print(f"{tag}导出素材 {len(copied)} 项；跳过 {len(skipped)} 项（源目录/超大/缺失）。")
     print(f"{tag}跳过 private 或未发布 {len(skipped_private)} 项：{', '.join(map(str, skipped_private)) or '无'}")
+    print(f"{tag}跳过软删(deleted) {len(skipped_deleted)} 项：{', '.join(map(str, skipped_deleted)) or '无'}")
     print(f"{tag}去 EXIF 图片 {exif_stripped} 张（最长边 ≤{MAX_EDGE}px）。")
     if not args.keep_stale:
         print(f"{tag}清理残留文件 {removed} 个。")
