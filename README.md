@@ -37,7 +37,28 @@ python3 -m http.server 8766
 python3 gallery-site/scripts/sync.py
 ```
 
+> ⚠️ **公开性质与不可撤回性**：本端是**无鉴权公开静态站**，导出的文字、图片、音频、成片均可被搜索引擎收录、被任意转载与缓存。
+> 从快照里移除某个项目**不等于删除**已经传播出去的副本，撤回只能"停止继续分发"。
+> 因此脚本默认 **fail-closed**：未显式标记为公开的内容一律不导出。
+
+### 可见性闸门（必须了解）
+
+| 层级 | 字段 | 规则 |
+|---|---|---|
+| 项目 | `visibility` + `published` | `visibility="public"` **且** `published=true` 才导出；缺省视为 `private` |
+| 素材库项 | `visibility` | 显式值时以其为准；未声明时按 `usedBy` 归属项目推导（归属项目全为 private → 视为 private） |
+| 图片 | — | 最长边压到 ≤1600px、重编码、**剥离 EXIF**（含 GPS/设备/时间） |
+
+跳过数量会在同步日志里逐项打印（`跳过 private 或未发布 N 项`），`--check` 可先看一遍再落盘。
+
+```bash
+python3 scripts/sync.py --check      # 只统计：将导出/将跳过/将删除/去 EXIF 张数，不写盘
+python3 scripts/sync.py              # 落盘，并清理 assets/ 下不再被引用的旧文件
+python3 scripts/sync.py --keep-stale # 落盘但不清理旧文件（不建议）
+```
+
 脚本规则：
+- **只导出 `visibility=public` 且 `published=true` 的项目**，其余整体跳过（含素材、分镜、成片）；
 - 剥离不可托管的源目录引用（`../../` 开头的 `keyframeSource` / `release.finalVideo` / `exports[].path`），不挂 `img/video`；
 - 复制工作台内可托管素材（`assets/...`、`out/...`）到 `assets/`，快照路径改写为展示站相对路径；
 - 裸文件名立绘回退到 `assets/portraits/` 解析；
@@ -57,7 +78,7 @@ python3 gallery-site/scripts/sync.py
 ## 数据契约（复用工作台模型 v2）
 
 - 顶层：`meta`（含 `site` 站点配置）/ `collections[]` / `projects[]` / `library[]`。
-- 项目：`id / title / collection / genre / status / description / episodes[] / assets / release`。
+- 项目：`id / title / collection / genre / status / description / episodes[] / assets / release / visibility / published`（后两者是公开站导出闸门，缺省 `private`/`false`）。
 - 分镜：`episodes[].shots[]`；镜头状态派生：有 `video` → 视频；否则有 `audio` → 旁白；否则有 `keyframe` → 关键帧；否则待补。
 - 剧本兼容两种结构：v2 `script.versions[]`，v1 扁平 `original / translation / desc / characters / scenes`；展示端读取层统一归一，不回写基线。
 - 详情取值：成片 `release.finalVideo`；分镜墙 `shots[]`；角色/场景取自剧本 `characters/scenes` 与 `library`（按 `usedBy` 归属过滤）；剧本区分「原文 / 白话释义 / 考述」三栏。

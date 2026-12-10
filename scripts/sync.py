@@ -1,42 +1,82 @@
 #!/usr/bin/env python3
-"""工作台数据/素材 → 纯静态展示站快照。
+"""工作台数据/素材 → 纯静态展示站快照（带可见性闸门）。
 
-- 读取 `../shanhaijing-series/data/projects.json`（只读基线，不改工作台）。
-- 剥离不可托管的源目录引用（`../../` 开头）：这些路径仅作回填/精修备注，不挂 img/video。
-- 复制工作台内可托管素材（`assets/...`、`out/...`）到展示站 `assets/...`，并把快照路径改写为展示站相对路径。
-- 输出清洗后的 `gallery-site/data/projects.json`。
+⚠️ 安全声明：本脚本产出的内容会进入**无鉴权公开静态站**，可被搜索引擎收录与任意转载。
+   "撤回"只等于从下一次快照里移除，**不等于删除**已经抓取/转载的副本。默认不导出任何私有内容。
+
+可见性规则（fail-closed）：
+- 项目级：`visibility` ∈ {`private`, `public`}，缺省视为 `private`；且必须 `published` 为真。
+  二者任一不满足 → 整个项目（含其素材、分镜、成片）一律跳过，并计入"跳过 private/未发布"。
+- 素材库项：`visibility` 缺省视为 `private`，仅 `public` 导出。
+- 图片导出：最长边压到 `MAX_EDGE` 以内并重编码，**剥离全部 EXIF**（含 GPS/设备/时间）。
+- 生成后清理：`assets/` 下不再被快照引用的文件会被删除（`--keep-stale` 可关闭），避免旧素材残留继续暴露。
 
 用法：
-    python3 gallery-site/scripts/sync.py
+    python3 gallery-site/scripts/sync.py            # 生成快照
+    python3 gallery-site/scripts/sync.py --check    # 只统计将导出/将跳过/将删除，不写盘
+    python3 gallery-site/scripts/sync.py --keep-stale
 """
+import argparse
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]          # gallery-site/
 WB = ROOT.parent / "shanhaijing-series"             # 工作台
 SITE = ROOT
-WB_DATA = WB / "data" / "projects.json"
+WB_DATA = Path(os.environ.get("GALLERY_WB_DATA") or (WB / "data" / "projects.json"))
 OUT_DATA = SITE / "data" / "projects.json"
+ASSETS = SITE / "assets"
 
 # 单文件超过该大小（MB）则跳过入包，快照标 hosted=false（二期走 CDN）
 SIZE_LIMIT_MB = 25
+# 导出图片最长边（px）
+MAX_EDGE = 1600
+# 会被重编码去 EXIF 的扩展名（GIF 保留动画，不重编码）
+RASTER_EXT = {".png", ".jpg", ".jpeg", ".webp"}
 
-copied = []
-skipped = []
+copied: list[str] = []
+skipped: list[str] = []
+skipped_private: list[str] = []
+exif_stripped = 0
+CHECK = False
+
+try:
+    from PIL import Image  # 可选依赖：缺失时降级为原样复制并告警
+except ImportError:  # pragma: no cover
+    Image = None
 
 
+def noise(msg: str) -> None:
+    skipped.append(msg)
+
+
+# ---------------------------------------------------------------- 可见性
+def is_public_project(proj: dict) -> bool:
+    return str(proj.get("visibility", "private")).lower() == "public" and bool(proj.get("published"))
+
+
+def is_public_item(item: dict, public_ids: set[str]) -> bool:
+    """素材库项：显式 visibility 优先；未显式声明时按归属项目推导（归属项目全 private → 视为 private）。"""
+    explicit = item.get("visibility")
+    if explicit is not None:
+        return str(explicit).lower() == "public"
+    for used in item.get("usedBy") or []:
+        if str(used).split("/")[0] in public_ids:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- 路径
 def _dest_for(rel: str) -> Path:
-    """工作台内相对路径 → 展示站内目标路径。"""
     if rel.startswith("out/"):
-        # out/<file> → assets/<proj-stem>/<file>，proj 由调用方兜底时单独处理
         return SITE / "assets" / "out" / Path(rel).name
     return SITE / rel
 
 
 def _resolve(rel: str) -> Path | None:
-    """在工作台内解析素材文件；裸文件名回退到 portraits / assets 目录。"""
     direct = WB / rel
     if direct.exists():
         return direct
@@ -47,45 +87,78 @@ def _resolve(rel: str) -> Path | None:
     return None
 
 
+def _sanitize_image(src: Path, dest: Path) -> None:
+    """缩放 + 去 EXIF + 重编码；失败则原样复制（并告警）。"""
+    global exif_stripped
+    if Image is None or CHECK:
+        if not CHECK:
+            shutil.copy2(src, dest)
+        return
+    try:
+        with Image.open(src) as im:
+            im.load()
+            has_exif = bool(im.info.get("exif"))
+            w, h = im.size
+            if max(w, h) > MAX_EDGE:
+                im.thumbnail((MAX_EDGE, MAX_EDGE), Image.LANCZOS)
+            clean = im.convert("RGBA") if im.mode in ("P", "LA", "RGBA") else im.convert("RGB")
+            save_kw = {}
+            if dest.suffix.lower() in (".jpg", ".jpeg"):
+                clean = clean.convert("RGB")
+                save_kw = {"quality": 85, "optimize": True, "progressive": True}
+            elif dest.suffix.lower() == ".png":
+                save_kw = {"optimize": True}
+            elif dest.suffix.lower() == ".webp":
+                save_kw = {"quality": 85, "method": 6}
+            clean.save(dest, **save_kw)
+            if has_exif:
+                exif_stripped += 1
+    except Exception as exc:  # noqa: BLE001 - 单文件失败不应中断整批导出
+        noise(f"{src.name} 图片处理失败({exc})，原样复制")
+        shutil.copy2(src, dest)
+
+
 def clean_asset_path(rel: str, proj_id: str = "") -> str:
-    """清洗单条素材路径；返回展示站可托管相对路径，不可托管返回 ''。"""
     if not rel:
         return ""
     rel = rel.strip()
-    # 源目录原件：不托管
     if rel.startswith("../../"):
-        skipped.append(rel)
+        noise(rel)
         return ""
     src = _resolve(rel)
     if src is None:
-        skipped.append(rel)
+        noise(rel)
         return ""
     size_mb = src.stat().st_size / 1024 / 1024
     if size_mb > SIZE_LIMIT_MB:
-        skipped.append(f"{rel} ({size_mb:.1f}MB 超限)")
+        noise(f"{rel} ({size_mb:.1f}MB 超限)")
         return ""
     if rel.startswith("out/"):
-        dest = SITE / "assets" / proj_id / "full.mp4"
+        dest = ASSETS / proj_id / "full.mp4"
     elif "/" not in rel:
-        # 裸文件名回退：按实际所在目录归位到 portraits
-        dest = SITE / "assets" / "portraits" / src.name
+        dest = ASSETS / "portraits" / src.name
     else:
         dest = _dest_for(rel)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dest)
     hosted = str(dest.relative_to(SITE)).replace(os.sep, "/")
     copied.append(hosted)
+    if CHECK:
+        return hosted
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if src.suffix.lower() in RASTER_EXT:
+        _sanitize_image(src, dest)
+    else:
+        shutil.copy2(src, dest)
     return hosted
 
 
+# ---------------------------------------------------------------- 清洗
 def clean_release(target: dict, proj_id: str) -> None:
     rel = target.get("release") or {}
     if rel.get("finalVideo"):
         rel["finalVideo"] = clean_asset_path(rel["finalVideo"], proj_id)
     kept = []
     for exp in rel.get("exports") or []:
-        p = exp.get("path")
-        exp["path"] = clean_asset_path(p, proj_id)
+        exp["path"] = clean_asset_path(exp.get("path"), proj_id)
         if exp["path"]:
             kept.append(exp)
     rel["exports"] = kept
@@ -98,9 +171,8 @@ def clean_assets(assets: dict, proj_id: str) -> None:
         if assets.get(key):
             assets[key] = clean_asset_path(assets[key], proj_id)
     for key in ("characters", "scenes", "props", "keyframes", "frames"):
-        arr = assets.get(key) or []
         cleaned = []
-        for item in arr:
+        for item in assets.get(key) or []:
             if isinstance(item, str):
                 cleaned.append(clean_asset_path(item, proj_id))
             elif isinstance(item, dict) and item.get("image"):
@@ -115,18 +187,15 @@ def clean_shot(shot: dict, proj_id: str) -> None:
     for key in ("keyframe", "video", "audio"):
         if shot.get(key):
             shot[key] = clean_asset_path(shot[key], proj_id)
-    # 源目录大图备注剥离
     if shot.get("keyframeSource"):
         shot["keyframeSource"] = ""
     shot["hosted"] = bool(shot.get("keyframe") or shot.get("video") or shot.get("audio"))
 
 
 def fallback_full_video(proj: dict) -> None:
-    """兜底：若成片未解析到可托管文件，复用集级成片，或扫描 out/ 匹配 mp4 入包。"""
     rel = proj.setdefault("release", {})
     if rel.get("finalVideo"):
         return
-    # 复用任一集级已托管成片
     for ep in proj.get("episodes", []):
         ep_rel = ep.get("release") or {}
         if ep_rel.get("finalVideo"):
@@ -136,23 +205,24 @@ def fallback_full_video(proj: dict) -> None:
     if not out_dir.exists():
         return
     pid = proj["id"]
-    # 仅采用文件名含项目 id 前缀的产物，避免把别的项目成片误配进来
     mp4s = [p for p in out_dir.glob("*.mp4") if pid.split("-")[0] in p.name or pid in p.name]
     if not mp4s:
         return
     src = sorted(mp4s, key=lambda p: p.stat().st_size, reverse=True)[0]
     size_mb = src.stat().st_size / 1024 / 1024
     if size_mb > SIZE_LIMIT_MB:
-        skipped.append(f"{src.name} ({size_mb:.1f}MB 超限)")
+        noise(f"{src.name} ({size_mb:.1f}MB 超限)")
         return
-    dest = SITE / "assets" / pid / "full.mp4"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dest)
-    rel["finalVideo"] = str(dest.relative_to(SITE)).replace(os.sep, "/")
-    copied.append(rel["finalVideo"])
+    dest = ASSETS / pid / "full.mp4"
+    hosted = str(dest.relative_to(SITE)).replace(os.sep, "/")
+    copied.append(hosted)
+    if not CHECK:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+    rel["finalVideo"] = hosted
     rel.setdefault("exports", []).append({
         "kind": "film",
-        "path": rel["finalVideo"],
+        "path": hosted,
         "durationSec": None,
         "resolution": "",
         "createdAt": "",
@@ -160,11 +230,60 @@ def fallback_full_video(proj: dict) -> None:
     })
 
 
-def main() -> None:
-    data = json.loads(WB_DATA.read_text(encoding="utf-8"))
+# ---------------------------------------------------------------- 残留清理
+def referenced_paths(data: dict) -> set[str]:
+    found: set[str] = set()
 
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in ("finalVideo", "image", "keyframe", "video", "audio", "portrait", "path") and isinstance(v, str):
+                    if v.startswith("assets/"):
+                        found.add(v)
+                else:
+                    walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(data)
+    return found
+
+
+def prune_stale(data: dict) -> int:
+    if not ASSETS.exists():
+        return 0
+    keep = referenced_paths(data)
+    removed = 0
+    for path in sorted(ASSETS.rglob("*"), reverse=True):
+        rel = str(path.relative_to(SITE)).replace(os.sep, "/")
+        if path.is_file() and rel not in keep:
+            print(f"  {'[check] ' if CHECK else ''}删除残留: {rel}")
+            removed += 1
+            if not CHECK:
+                path.unlink()
+    if not CHECK:
+        for path in sorted(ASSETS.rglob("*"), reverse=True):
+            if path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
+    return removed
+
+
+def main() -> int:
+    global CHECK
+    ap = argparse.ArgumentParser(description="工作台 → 静态展示站快照（仅导出 public 且已发布内容）")
+    ap.add_argument("--check", action="store_true", help="只统计不写盘")
+    ap.add_argument("--keep-stale", action="store_true", help="不清理 assets/ 下不再被引用的旧文件")
+    args = ap.parse_args()
+    CHECK = args.check
+
+    data = json.loads(WB_DATA.read_text(encoding="utf-8"))
+    out_projects = []
     for proj in data.get("projects", []):
         pid = proj["id"]
+        if not is_public_project(proj):
+            skipped_private.append(pid)
+            continue
         clean_assets(proj.get("assets") or {}, pid)
         clean_release(proj, pid)
         for ep in proj.get("episodes", []):
@@ -173,19 +292,41 @@ def main() -> None:
             for shot in ep.get("shots", []):
                 clean_shot(shot, pid)
         fallback_full_video(proj)
+        out_projects.append(proj)
 
+    out_library = []
+    public_ids = {p["id"] for p in out_projects}
     for item in data.get("library", []):
+        if not is_public_item(item, public_ids):
+            skipped_private.append(item.get("id", "?"))
+            continue
         if item.get("image"):
             item["image"] = clean_asset_path(item["image"], item.get("id", ""))
+        out_library.append(item)
 
-    OUT_DATA.parent.mkdir(parents=True, exist_ok=True)
-    OUT_DATA.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    data["projects"] = out_projects
+    data["library"] = out_library
 
-    print(f"快照写入: {OUT_DATA.relative_to(ROOT.parent)}")
-    print(f"入包素材 {len(copied)} 项；跳过 {len(skipped)} 项。")
-    for s in skipped:
+    removed = 0 if args.keep_stale else prune_stale(data)
+
+    if not CHECK:
+        OUT_DATA.parent.mkdir(parents=True, exist_ok=True)
+        OUT_DATA.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    tag = "[check] " if CHECK else ""
+    print(f"{tag}快照: {OUT_DATA.relative_to(ROOT.parent)}（项目 {len(out_projects)} / 素材库 {len(out_library)}）")
+    print(f"{tag}导出素材 {len(copied)} 项；跳过 {len(skipped)} 项（源目录/超大/缺失）。")
+    print(f"{tag}跳过 private 或未发布 {len(skipped_private)} 项：{', '.join(map(str, skipped_private)) or '无'}")
+    print(f"{tag}去 EXIF 图片 {exif_stripped} 张（最长边 ≤{MAX_EDGE}px）。")
+    if not args.keep_stale:
+        print(f"{tag}清理残留文件 {removed} 个。")
+    print("⚠️ 公开站内容可被搜索引擎收录与转载；从快照移除不等于删除已传播的副本。")
+    if Image is None:
+        print("⚠️ 未安装 Pillow：图片未缩放/未去 EXIF，请 `pip install Pillow` 后重跑。", file=sys.stderr)
+    for s in skipped[:20]:
         print(f"  - 跳过: {s}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
